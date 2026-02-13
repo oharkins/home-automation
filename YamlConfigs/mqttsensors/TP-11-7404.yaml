@@ -36,9 +36,9 @@
 
 - name: "ma value"
   unique_id: "ma_value"
-  unit_of_measurement: "ma"
+  device_class: "current"
+  unit_of_measurement: "mA"
   state_topic: "chirp/363536334F317404/ma"
-  device_class: "volume_storage"
   value_template: "{{value_json.value }}"
   device:
     identifiers:
