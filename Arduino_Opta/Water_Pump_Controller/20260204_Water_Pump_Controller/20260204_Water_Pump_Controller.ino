@@ -13,9 +13,9 @@
  * - 3-position mode selector on I7 (A6) and I8 (A7)
  * - Front panel status LEDs:
  *     LED 1: Low Pressure fault
- *     LED 2: Overcurrent fault
- *     LED 3: Undercurrent fault
- *     LED 4: System OK (no faults)
+ *     LED 2: High Pressure fault
+ *     LED 3: Overcurrent fault
+ *     LED 4: Undercurrent fault
  * - Publishes pressure, amps, depth1, depth2, pump status, fault status to MQTT
  * - Subscribes to MQTT for mode changes and reset commands
  * - Home Assistant auto-discovery
@@ -40,7 +40,7 @@
  *   Position | Pin A (I7) | Pin B (I8) | Mode
  *   ---------|------------|------------|------
  *      1     |   HIGH     |   HIGH     | OFF
- *      2     |   LOW      |   HIGH     | ON (Manual/Priming)
+ *      2     |   LOW      |   HIGH     | PRIME (Manual Priming)
  *      3     |   HIGH     |   LOW      | AUTO
  * 
  * Wiring Example for 3-Position Rotary Switch:
@@ -48,7 +48,7 @@
  *   - Add 10K resistor from I8 to +V
  *   - Connect common terminal of rotary switch to GND
  *   - Position 1: No connection (both pins HIGH via pull-ups) = OFF
- *   - Position 2: Connect to I7 (grounds Pin A) = ON
+ *   - Position 2: Connect to I7 (grounds Pin A) = PRIME
  *   - Position 3: Connect to I8 (grounds Pin B) = AUTO
  * 
  * Alternative: Use two SPST toggle switches:
@@ -56,27 +56,29 @@
  *   - Switch A between I7 and GND
  *   - Switch B between I8 and GND
  *   - Both OFF (HIGH/HIGH) = OFF mode
- *   - Switch A ON (LOW/HIGH) = ON mode
+ *   - Switch A ON (LOW/HIGH) = PRIME mode
  *   - Switch B ON (HIGH/LOW) = AUTO mode
  *
  * Operation Modes:
- * - OFF:  Pump is completely off, all fault checking disabled
- *         - Cycling to OFF mode automatically clears any active faults
- * - ON:   Pump runs continuously (manual/priming mode)
- *         - Ignores low pressure warnings (for priming)
- *         - Respects HIGH PRESSURE CUTOUT (stops at 60 PSI, auto-restarts when pressure drops)
- *         - Ignores undercurrent faults (for priming/variable loads)
- *         - Still respects overcurrent protection
- * - AUTO: Pump runs automatically with full fault protection
- *         - All fault checks active (low pressure, overcurrent, undercurrent)
- *         - Pump turns on automatically, stops only on fault
+ * - OFF:   Pump is completely off, all fault checking disabled
+ *          - Cycling to OFF mode automatically clears any active faults
+ * - PRIME: Pump runs ONLY while Reset Button is held down (momentary operation)
+ *          - Ignores all fault conditions (low pressure, undercurrent, overcurrent)
+ *          - Automatically stops pump when pressure reaches 60 PSI (no fault triggered)
+ *          - Purpose: Safe manual priming without triggering faults
+ * - AUTO:  Automatic pressure control with full fault protection
+ *          - Pump turns ON when pressure drops to 40 PSI (cut in)
+ *          - Pump turns OFF when pressure reaches 60 PSI (cut out)
+ *          - All fault checks active (low pressure, overcurrent, undercurrent)
  *
  * Fault Protection:
  * - LOW PRESSURE:  Faults if pressure < 30 PSI while pump is running (AUTO mode only)
- * - HIGH PRESSURE: Cutout at 60 PSI in ON mode (not a fault, auto-restarts)
- * - OVERCURRENT:   Faults if amps > 10A for more than 6 seconds (ON and AUTO modes)
+ * - HIGH PRESSURE: Cutout at 60 PSI in AUTO mode (automatic), stops pump at 60 PSI in PRIME mode (no fault)
+ * - AUTO MODE:     Cut in at 40 PSI, cut out at 60 PSI (automatic pressure control)
+ * - OVERCURRENT:   Faults if amps > 10A for more than 6 seconds (AUTO mode only)
  * - UNDERCURRENT:  Faults if amps <= 3A for more than 6 seconds while running (AUTO mode only)
  * - Reset via USER button, cycling mode selector to OFF, or MQTT reset command
+ * - PRIME MODE:    Ignores all faults, stops pump at 60 PSI automatically
  *
  * MQTT Topics:
  *   Publish:
@@ -86,11 +88,11 @@
  *     opta/pump/depth2       - Water depth sensor 2 in meters (0-2m)
  *     opta/pump/status       - "ON" or "OFF"
  *     opta/pump/fault        - "OK", "LOW_PRESSURE", "OVERCURRENT", or "UNDERCURRENT"
- *     opta/pump/mode         - "OFF", "ON", or "AUTO"
+ *     opta/pump/mode         - "OFF", "PRIME", or "AUTO"
  *     opta/pump/availability - "online" or "offline"
  *   Subscribe:
  *     opta/pump/reset        - "RESET" to clear fault
- *     opta/pump/mode/set     - "OFF", "ON", or "AUTO" to change operation mode
+ *     opta/pump/mode/set     - "OFF", "PRIME", or "AUTO" to change operation mode
  */
 
 /*
@@ -119,9 +121,10 @@
 // These are predefined in the Opta core as LED_D0, LED_D1, LED_D2, LED_D3
 // Mapping to our application:
 // LED_D0 = Status LED 1 (Low Pressure fault indicator)
-// LED_D1 = Status LED 2 (Overcurrent fault indicator)
-// LED_D2 = Status LED 3 (Undercurrent fault indicator)
-// LED_D3 = Status LED 4 (System OK indicator)
+// LED_D1 = Status LED 2 (High Pressure fault indicator)
+// LED_D2 = Status LED 3 (Overcurrent fault indicator)
+// LED_D3 = Status LED 4 (Undercurrent fault indicator)
+// Note: When no faults, all LEDs off except system monitoring via serial
 
 // ============== CONFIGURATION ==============
 
@@ -156,7 +159,7 @@ const char* topicMode         = "opta/pump/mode";
 const char* topicModeCommand  = "opta/pump/mode/set";
 
 // Sensor Calibration
-const float PRESSURE_MAX = 87.0;
+const float PRESSURE_MAX = 91.8;    // Calibrated: with 81.6 controller read 53.3 when gauge read 60 (81.6 * 60/53.3)
 const float PRESSURE_MIN = 0.0;
 const float AMP_MAX = 20.0;
 const float AMP_MIN = 0.0;
@@ -165,19 +168,26 @@ const float DEPTH_MIN = 0.0;      // meters - min depth
 
 // Fault Thresholds
 const float LOW_PRESSURE_THRESHOLD = 30.0;    // PSI - fault if below this
-const float HIGH_PRESSURE_CUTOUT = 60.0;      // PSI - cutout if above this (ON mode)
-const float OVERCURRENT_THRESHOLD = 10.0;     // Amps - fault if above this
-const float UNDERCURRENT_THRESHOLD = 3.0;     // Amps - fault if below this when running
+const float HIGH_PRESSURE_CUTOUT = 60.0;      // PSI - cutout if above this (both ON and AUTO modes)
+const float AUTO_PRESSURE_CUTIN = 50.0;       // PSI - cut in at this pressure (AUTO mode only)
+const unsigned long PRESSURE_GRACE_PERIOD = 6000; // ms - gives time for the pump to build pressure and be above the LOW_PRESSURE_THRESHOLD
+const float OVERCURRENT_THRESHOLD = 11.0;     // Amps - fault if above this
+const float UNDERCURRENT_THRESHOLD = 9.2;     // Amps - fault if below this when running
 const unsigned long UNDERCURRENT_DELAY = 6000; // ms - must be below for this duration
 const unsigned long OVERCURRENT_DELAY = 6000; // ms - must exceed for this duration
 
+
 // Timing (all const for optimization)
-const unsigned long PUBLISH_INTERVAL = 1000;
+const unsigned long PUBLISH_INTERVAL = 10000; // ms - MQTT Publish Frequency
 const unsigned long RECONNECT_INTERVAL = 5000;
 const unsigned long DEBOUNCE_DELAY = 50;
 const unsigned long ETH_CHECK_INTERVAL = 1000;
 const unsigned long MQTT_CONNECT_TIMEOUT = 2000;
-const unsigned long PRESSURE_GRACE_PERIOD = 6000;
+
+
+// Analog Input Filtering
+const int FILTER_WINDOW_SIZE = 20;        // Number of samples to average
+const unsigned long FILTER_SAMPLE_INTERVAL = 100;  // ms between samples (20 samples * 100ms = 2 seconds)
 
 // ============== PIN DEFINITIONS ==============
 
@@ -200,7 +210,7 @@ const unsigned long PRESSURE_GRACE_PERIOD = 6000;
 //
 // Mode selector truth table (active LOW with EXTERNAL pull-ups):
 // A=HIGH, B=HIGH (11) = OFF mode
-// A=LOW,  B=HIGH (01) = ON mode (manual/priming)
+// A=LOW,  B=HIGH (01) = PRIME mode (manual priming)
 // A=HIGH, B=LOW  (10) = AUTO mode
 // A=LOW,  B=LOW  (00) = Reserved/unused
 
@@ -209,16 +219,16 @@ const unsigned long PRESSURE_GRACE_PERIOD = 6000;
 #define FAULT_LIGHT D1       // Relay 2 - Fault indicator light
 
 // Status LEDs (front panel) - mapped to Opta status LEDs
-#define LED_LOW_PRESSURE  LED_D0   // LED 1 - Low pressure fault
-#define LED_OVERCURRENT   LED_D1   // LED 2 - Overcurrent fault
-#define LED_UNDERCURRENT  LED_D2   // LED 3 - Undercurrent fault
-#define LED_SYSTEM_OK     LED_D3   // LED 4 - System OK (no fault)
+#define LED_LOW_PRESSURE   LED_D0   // LED 1 - Low pressure fault
+#define LED_HIGH_PRESSURE  LED_D1   // LED 2 - High pressure fault
+#define LED_OVERCURRENT    LED_D2   // LED 3 - Overcurrent fault
+#define LED_UNDERCURRENT   LED_D3   // LED 4 - Undercurrent fault
 
 // ============== OPERATION MODES ==============
 
 enum OperationMode {
   MODE_OFF,   // Pump off, all faults ignored
-  MODE_ON,    // Pump on (manual), ignores low pressure (for priming), respects current limits
+  MODE_PRIME, // Pump runs while reset button held, ignores all faults, stops at 60 PSI
   MODE_AUTO   // Normal automatic operation with all fault protections
 };
 
@@ -228,7 +238,61 @@ enum FaultState {
   FAULT_NONE,
   FAULT_LOW_PRESSURE,
   FAULT_OVERCURRENT,
-  FAULT_UNDERCURRENT
+  FAULT_UNDERCURRENT,
+  FAULT_HIGH_PRESSURE
+};
+
+// ============== ANALOG INPUT FILTER CLASS ==============
+
+class AnalogFilter {
+private:
+  float samples[FILTER_WINDOW_SIZE];
+  int currentIndex;
+  int sampleCount;
+  unsigned long lastSampleTime;
+  
+public:
+  AnalogFilter() : currentIndex(0), sampleCount(0), lastSampleTime(0) {
+    for (int i = 0; i < FILTER_WINDOW_SIZE; i++) {
+      samples[i] = 0.0;
+    }
+  }
+  
+  // Add a new sample if enough time has passed
+  void addSample(float value) {
+    unsigned long now = millis();
+    if (now - lastSampleTime >= FILTER_SAMPLE_INTERVAL) {
+      samples[currentIndex] = value;
+      currentIndex = (currentIndex + 1) % FILTER_WINDOW_SIZE;
+      if (sampleCount < FILTER_WINDOW_SIZE) {
+        sampleCount++;
+      }
+      lastSampleTime = now;
+    }
+  }
+  
+  // Get the averaged value
+  float getAverage() const {
+    if (sampleCount == 0) return 0.0;
+    
+    float sum = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+      sum += samples[i];
+    }
+    return sum / sampleCount;
+  }
+  
+  // Check if filter is fully populated
+  bool isReady() const {
+    return sampleCount >= FILTER_WINDOW_SIZE;
+  }
+  
+  // Reset the filter
+  void reset() {
+    currentIndex = 0;
+    sampleCount = 0;
+    lastSampleTime = 0;
+  }
 };
 
 // ============== GLOBAL VARIABLES ==============
@@ -236,7 +300,13 @@ enum FaultState {
 EthernetClient ethClient;
 MqttClient mqttClient(ethClient);
 
-OperationMode operationMode = MODE_AUTO;  // Default to AUTO mode
+// Analog input filters
+AnalogFilter pressureFilter;
+AnalogFilter ampsFilter;
+AnalogFilter depth1Filter;
+AnalogFilter depth2Filter;
+
+OperationMode operationMode = MODE_OFF;  // Default to Off mode
 bool pumpState = false;
 float currentPressure = 0.0;
 float currentAmps = 0.0;
@@ -281,9 +351,9 @@ void setup() {
 
   // Initialize status LEDs
   pinMode(LED_LOW_PRESSURE, OUTPUT);
+  pinMode(LED_HIGH_PRESSURE, OUTPUT);
   pinMode(LED_OVERCURRENT, OUTPUT);
   pinMode(LED_UNDERCURRENT, OUTPUT);
-  pinMode(LED_SYSTEM_OK, OUTPUT);
   updateStatusLEDs();  // Set initial LED state
 
   // Initialize button inputs
@@ -307,7 +377,10 @@ void setup() {
   Serial.println(" PSI (AUTO mode only)");
   Serial.print("High pressure cutout: ");
   Serial.print(HIGH_PRESSURE_CUTOUT);
-  Serial.println(" PSI (ON mode)");
+  Serial.println(" PSI (AUTO mode), fault in ON mode");
+  Serial.print("Auto mode cut in: ");
+  Serial.print(AUTO_PRESSURE_CUTIN);
+  Serial.println(" PSI");
   Serial.print("Overcurrent threshold: ");
   Serial.print(OVERCURRENT_THRESHOLD);
   Serial.print(" A for ");
@@ -557,13 +630,23 @@ void readSensors() {
   const float voltageDepth1 = (rawDepth1 * 10.0) / 4095.0;
   const float voltageDepth2 = (rawDepth2 * 10.0) / 4095.0;
 
-  currentPressure = constrain(mapFloat(voltagePressure, 0.0, 10.0, PRESSURE_MIN, PRESSURE_MAX), PRESSURE_MIN, PRESSURE_MAX);
-  currentAmps = constrain(mapFloat(voltageAmps, 0.0, 10.0, AMP_MIN, AMP_MAX), AMP_MIN, AMP_MAX);
+  // Calculate instantaneous values
+  float instantPressure = constrain(mapFloat(voltagePressure, 0.0, 10.0, PRESSURE_MIN, PRESSURE_MAX), PRESSURE_MIN, PRESSURE_MAX);
+  float instantAmps = constrain(mapFloat(voltageAmps, 0.0, 10.0, AMP_MIN, AMP_MAX), AMP_MIN, AMP_MAX);
+  float instantDepth1 = constrain(mapFloat(voltageDepth1, 2.0, 10.0, DEPTH_MIN, DEPTH_MAX), DEPTH_MIN, DEPTH_MAX);
+  float instantDepth2 = constrain(mapFloat(voltageDepth2, 2.0, 10.0, DEPTH_MIN, DEPTH_MAX), DEPTH_MIN, DEPTH_MAX);
   
-  // 4-20mA sensors: 4mA = 2V (0m), 20mA = 10V (2m)
-  // Map 2V-10V to 0-2m depth
-  currentDepth1 = constrain(mapFloat(voltageDepth1, 2.0, 10.0, DEPTH_MIN, DEPTH_MAX), DEPTH_MIN, DEPTH_MAX);
-  currentDepth2 = constrain(mapFloat(voltageDepth2, 2.0, 10.0, DEPTH_MIN, DEPTH_MAX), DEPTH_MIN, DEPTH_MAX);
+  // Add samples to filters
+  pressureFilter.addSample(instantPressure);
+  ampsFilter.addSample(instantAmps);
+  depth1Filter.addSample(instantDepth1);
+  depth2Filter.addSample(instantDepth2);
+  
+  // Use filtered values (or instant values if filter not ready yet)
+  currentPressure = pressureFilter.isReady() ? pressureFilter.getAverage() : instantPressure;
+  currentAmps = ampsFilter.isReady() ? ampsFilter.getAverage() : instantAmps;
+  currentDepth1 = depth1Filter.isReady() ? depth1Filter.getAverage() : instantDepth1;
+  currentDepth2 = depth2Filter.isReady() ? depth2Filter.getAverage() : instantDepth2;
 }
 
 inline float mapFloat(float x, float inMin, float inMax, float outMin, float outMax) {
@@ -580,7 +663,8 @@ void checkResetButton() {
   const bool buttonState = digitalRead(BTN_USER);
 
   // Detect rising edge (button press)
-  if (!lastButtonState && buttonState) {
+  // In PRIME mode, button is used for pump control, not fault reset
+  if (!lastButtonState && buttonState && operationMode != MODE_PRIME) {
     Serial.println("USER button pressed - resetting fault");
     resetFault();
   }
@@ -596,7 +680,8 @@ void checkExternalResetButton() {
   const bool buttonState = digitalRead(RESET_BUTTON);
 
   // Detect falling edge (button press pulls LOW)
-  if (lastResetButtonState && !buttonState) {
+  // In PRIME mode, button is used for pump control, not fault reset
+  if (lastResetButtonState && !buttonState && operationMode != MODE_PRIME) {
     Serial.println("External RESET button pressed - resetting fault");
     resetFault();
   }
@@ -620,7 +705,7 @@ void checkModeSelector() {
   
   switch (pattern) {
     case 0b11: newMode = MODE_OFF; break;   // Both HIGH
-    case 0b01: newMode = MODE_ON; break;    // A LOW, B HIGH
+    case 0b01: newMode = MODE_PRIME; break; // A LOW, B HIGH
     case 0b10: newMode = MODE_AUTO; break;  // A HIGH, B LOW
     default:   newMode = MODE_OFF; break;   // Reserved (both LOW)
   }
@@ -654,10 +739,10 @@ void setOperationMode(OperationMode newMode) {
 
 const char* getModeString(OperationMode mode) {
   switch (mode) {
-    case MODE_OFF:  return "OFF";
-    case MODE_ON:   return "ON";
-    case MODE_AUTO: return "AUTO";
-    default:        return "UNKNOWN";
+    case MODE_OFF:   return "OFF";
+    case MODE_PRIME: return "PRIME";
+    case MODE_AUTO:  return "AUTO";
+    default:         return "UNKNOWN";
   }
 }
 
@@ -668,41 +753,42 @@ void checkFaults() {
 
   const unsigned long now = millis();
 
-  // === ON MODE (Manual/Priming) ===
-  if (operationMode == MODE_ON) {
-    // High pressure cutout (not a fault)
-    if (pumpState && currentPressure >= HIGH_PRESSURE_CUTOUT) {
-      pumpState = false;
-      digitalWrite(PUMP_RELAY, LOW);
-      Serial.print(F("High pressure cutout: "));
-      Serial.print(currentPressure);
-      Serial.println(F(" PSI"));
-      publishPumpStatus();
-      return;
-    }
-    
-    // Overcurrent check
-    if (currentAmps > OVERCURRENT_THRESHOLD) {
-      if (!overcurrentTiming) {
-        overcurrentTiming = true;
-        overcurrentStartTime = now;
-        Serial.println(F("Overcurrent detected, starting timer..."));
-      } else if (now - overcurrentStartTime >= OVERCURRENT_DELAY) {
-        triggerFault(FAULT_OVERCURRENT);
-        return;
-      }
-    } else if (overcurrentTiming) {
-      Serial.println(F("Current normalized, timer reset"));
-      overcurrentTiming = false;
-    }
-    
+  // === PRIME MODE (Manual Priming) ===
+  if (operationMode == MODE_PRIME) {
+    // PRIME mode ignores all faults
+    // Only stops pump at 60 PSI (handled in updatePumpOutput)
+    if (overcurrentTiming) overcurrentTiming = false;
     if (undercurrentTiming) undercurrentTiming = false;
     return;
   }
 
-  // === AUTO MODE (Full fault protection) ===
+  // === AUTO MODE (Automatic pressure control with full fault protection) ===
   
-  // Low pressure check with grace period
+  // High pressure cutout (not a fault - automatic pressure control)
+  if (pumpState && currentPressure >= HIGH_PRESSURE_CUTOUT) {
+    pumpState = false;
+    digitalWrite(PUMP_RELAY, LOW);
+    Serial.print(F("AUTO: High pressure cutout at "));
+    Serial.print(currentPressure);
+    Serial.println(F(" PSI"));
+    publishPumpStatus();
+    return;
+  }
+  
+  // Low pressure cut in (automatic pressure control)
+  if (!pumpState && currentPressure <= AUTO_PRESSURE_CUTIN) {
+    pumpState = true;
+    digitalWrite(PUMP_RELAY, HIGH);
+    Serial.print(F("AUTO: Pressure cut in at "));
+    Serial.print(currentPressure);
+    Serial.println(F(" PSI"));
+    publishPumpStatus();
+    // Start grace period when pump turns on
+    pressureGraceEndTime = now + PRESSURE_GRACE_PERIOD;
+    Serial.println(F("Starting 6s pressure grace period"));
+  }
+  
+  // Low pressure fault check with grace period
   const bool inGracePeriod = (pressureGraceEndTime > 0 && now < pressureGraceEndTime);
   
   if (!inGracePeriod) {
@@ -783,20 +869,20 @@ void resetFault() {
 
 const char* getFaultString(FaultState fault) {
   switch (fault) {
-    case FAULT_LOW_PRESSURE: return "LOW_PRESSURE";
-    case FAULT_OVERCURRENT:  return "OVERCURRENT";
-    case FAULT_UNDERCURRENT: return "UNDERCURRENT";
-    default:                 return "OK";
+    case FAULT_LOW_PRESSURE:  return "LOW_PRESSURE";
+    case FAULT_HIGH_PRESSURE: return "HIGH_PRESSURE";
+    case FAULT_OVERCURRENT:   return "OVERCURRENT";
+    case FAULT_UNDERCURRENT:  return "UNDERCURRENT";
+    default:                  return "OK";
   }
 }
 
 void updateStatusLEDs() {
-  // Efficiently update LEDs based on fault state
-  const bool isOK = (faultState == FAULT_NONE);
+  // Update LEDs based on fault state - each LED represents a specific fault
   digitalWrite(LED_LOW_PRESSURE, faultState == FAULT_LOW_PRESSURE);
+  digitalWrite(LED_HIGH_PRESSURE, faultState == FAULT_HIGH_PRESSURE);
   digitalWrite(LED_OVERCURRENT, faultState == FAULT_OVERCURRENT);
   digitalWrite(LED_UNDERCURRENT, faultState == FAULT_UNDERCURRENT);
-  digitalWrite(LED_SYSTEM_OK, isOK);
 }
 
 // ============== PUMP CONTROL ==============
@@ -810,14 +896,34 @@ void updatePumpOutput() {
       shouldRun = false;
       break;
       
-    case MODE_ON:
-      // Pump always on in ON mode (manual/priming), unless faulted
-      shouldRun = (faultState == FAULT_NONE);
+    case MODE_PRIME: {
+      // Pump runs ONLY while reset button is held down
+      // Check both built-in USER button and external reset button
+      bool resetButtonHeld = (digitalRead(BTN_USER) == HIGH) || (digitalRead(RESET_BUTTON) == LOW);
+      
+      // Stop pump if pressure reaches 60 PSI (automatic cutout, no fault)
+      if (currentPressure >= HIGH_PRESSURE_CUTOUT) {
+        shouldRun = false;
+        if (pumpState) {
+          Serial.print(F("PRIME: Pressure cutout at "));
+          Serial.print(currentPressure);
+          Serial.println(F(" PSI"));
+        }
+      } else {
+        shouldRun = resetButtonHeld;
+      }
       break;
+    }
       
     case MODE_AUTO:
-      // Pump on in AUTO mode, unless faulted
-      shouldRun = (faultState == FAULT_NONE);
+      // In AUTO mode, pump control is handled by checkFaults() based on pressure
+      // This function only ensures pump is off if there's a fault
+      if (faultState != FAULT_NONE) {
+        shouldRun = false;
+      } else {
+        // Don't change pump state - let checkFaults() handle it
+        return;
+      }
       break;
   }
 
