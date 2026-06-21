@@ -5,10 +5,17 @@ default_config:
 frontend:
   themes: !include_dir_merge_named themes
 
-sensor: !include_dir_merge_list sensors
+bluetooth:
 
+sensor: !include_dir_merge_list sensors
+template: !include_dir_merge_list templates
 automation: !include automations.yaml
 script: !include scripts.yaml
 scene: !include scenes.yaml
 mqtt:
   sensor: !include_dir_merge_list mqttsensors
+
+http:
+  use_x_forwarded_for: true
+  trusted_proxies:
+    - 10.58.82.0/24
