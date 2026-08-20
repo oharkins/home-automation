@@ -2,14 +2,25 @@
 
 Industrial-grade water pump controller with comprehensive monitoring, fault protection, and Home Assistant integration via MQTT.
 
+## Dual-Core Architecture (Recommended)
+
+The Opta STM32H747 has two CPU cores. This project splits the load so MQTT outages cannot stall pump control:
+
+| Core | Sketch | Responsibility |
+|------|--------|----------------|
+| **M4** | `M4_Control/M4_Control.ino` | Local PLC only: sensors, faults, mode switch, pump/fault relays, LEDs |
+| **M7** | `M7_Network/M7_Network.ino` | Ethernet + MQTT + Home Assistant discovery; pulls state from M4 over RPC |
+
+`20260204_Water_Pump_Controller/` is the older single-core fallback and is no longer preferred.
+
 ## Features
 
-- **Real-time Monitoring**: 0-10V pressure sensor (0-87 PSI) and 0-20A current sensor
-- **Multi-Mode Operation**: OFF, ON (manual/priming), and AUTO modes
+- **Dual-core isolation**: PLC on M4, network on M7 (MQTT disconnects cannot freeze local control)
+- **Real-time Monitoring**: Pressure, current, and dual water-depth sensors
+- **Multi-Mode Operation**: OFF, PRIME (manual/priming), and AUTO modes
 - **Advanced Fault Protection**: Low/high pressure, overcurrent, and undercurrent detection with configurable delays
 - **MQTT Integration**: Full Home Assistant auto-discovery with retained messages
-- **Non-blocking Architecture**: Local control operates independently of network status
-- **Visual Feedback**: 4 front panel LEDs for fault indication and system status
+- **Visual Feedback**: 4 front panel LEDs for fault indication
 - **Physical Controls**: Built-in USER button for fault reset and 3-position mode selector
 - **Graceful Recovery**: 6-second pressure grace period after fault reset to prevent false triggers
 
@@ -18,11 +29,14 @@ Industrial-grade water pump controller with comprehensive monitoring, fault prot
 ### Arduino Opta
 - **Board**: Arduino Opta (Mbed OS core, NOT Zephyr)
 - **Ethernet**: Built-in Ethernet port
+- **MCU**: STM32H747 dual-core (Cortex-M7 + Cortex-M4)
 
 ### Inputs
-- **I1 (A0)**: 0-10V pressure sensor (0-87 PSI range)
-- **I2 (A1)**: 0-10V current sensor (0-20A range)
+- **I1 (A0)**: 0-10V pressure sensor
+- **I2 (A1)**: 0-10V current sensor
+- **I4 (A3) / I5 (A4)**: 4-20mA water depth sensors
 - **BTN_USER**: Built-in USER button for fault reset (active HIGH)
+- **I6 (A5)**: External reset button (requires external 10K pull-up)
 - **I7 (A6)**: Mode selector Pin A (requires external 10K pull-up resistor to +V)
 - **I8 (A7)**: Mode selector Pin B (requires external 10K pull-up resistor to +V)
 
@@ -32,9 +46,9 @@ Industrial-grade water pump controller with comprehensive monitoring, fault prot
 
 ### Status LEDs (Front Panel)
 - **LED 1**: Low pressure fault indicator
-- **LED 2**: Overcurrent fault indicator
-- **LED 3**: Undercurrent fault indicator
-- **LED 4**: System OK (no faults)
+- **LED 2**: High pressure fault indicator
+- **LED 3**: Overcurrent fault indicator
+- **LED 4**: Undercurrent fault indicator
 
 ## Installation
 
@@ -52,18 +66,34 @@ Industrial-grade water pump controller with comprehensive monitoring, fault prot
 
 Via Library Manager (**Sketch > Include Library > Manage Libraries**):
 - `ArduinoMqttClient` (by Arduino)
-- `Arduino_JSON` (by Arduino) - used for Home Assistant discovery
 
 Built-in libraries (no installation needed):
 - `Ethernet` (included with Mbed OS Opta core)
+- `RPC` (included with Mbed OS Opta/Portenta family cores)
 
-### 3. Configure Network Settings
+### 3. Flash Dual-Core Sketches
 
-Edit the configuration section in the code:
+In Arduino IDE set:
+
+1. **Tools > Flash Split**: `1.5MB M7 + 0.5MB M4`
+2. Upload **M4 first**:
+   - Open `M4_Control/M4_Control.ino`
+   - **Tools > Target Core**: `M4 Coprocessor`
+   - Upload
+3. Upload **M7 second**:
+   - Open `M7_Network/M7_Network.ino`
+   - **Tools > Target Core**: `Main Core`
+   - Upload
+
+M7 calls `RPC.begin()` at boot, which starts the M4 PLC sketch.
+
+### 4. Configure Network Settings
+
+Edit the configuration section in `M7_Network/M7_Network.ino`:
 
 ```cpp
 // Network Settings
-const byte mac[] = { 0xA8, 0x61, 0x0A, 0x50, 0xA6, 0xB7 };  // Unique MAC address
+byte mac[] = { 0xA8, 0x61, 0x0A, 0x50, 0xA6, 0xB7 };  // Unique MAC address
 const IPAddress ip(10, 58, 82, 99);           // Opta static IP address
 const IPAddress gateway(10, 58, 82, 1);       // Your network gateway
 const IPAddress subnet(255, 255, 255, 0);     // Subnet mask
@@ -75,11 +105,13 @@ const char* mqttUser = "your-username";       // MQTT username (if required)
 const char* mqttPass = "your-password";       // MQTT password (if required)
 ```
 
+Fault thresholds and sensor calibration live in `M4_Control/M4_Control.ino`.
+
 **Note**: Use a unique MAC address for each Opta device on your network.
 
-### 4. Adjust Fault Thresholds (Optional)
+### 5. Adjust Fault Thresholds (Optional)
 
-Customize protection thresholds based on your pump specifications:
+Customize protection thresholds in `M4_Control/M4_Control.ino`:
 
 ```cpp
 // Pressure Thresholds

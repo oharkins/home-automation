@@ -1,4 +1,13 @@
 /*
+ * LEGACY SINGLE-CORE SKETCH
+ * =========================
+ * Prefer the dual-core split:
+ *   ../M4_Control/M4_Control.ino   (local PLC)
+ *   ../M7_Network/M7_Network.ino   (Ethernet/MQTT)
+ *
+ * This monolithic sketch keeps control + MQTT on one core and is retained
+ * only as a fallback / reference.
+ *
  * Arduino Opta Water Pressure Controller
  * With Home Assistant MQTT Auto-Discovery & Fault Protection
  *
