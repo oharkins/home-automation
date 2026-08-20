@@ -1,4 +1,13 @@
 /*
+ * LEGACY SINGLE-CORE SKETCH
+ * =========================
+ * Prefer the dual-core split:
+ *   ../M4_Control/M4_Control.ino   (local PLC)
+ *   ../M7_Network/M7_Network.ino   (Ethernet/MQTT)
+ *
+ * This monolithic sketch keeps control + MQTT on one core and is retained
+ * only as a fallback / reference.
+ *
  * Arduino Opta Water Pressure Controller
  * With Home Assistant MQTT Auto-Discovery & Fault Protection
  *
@@ -182,7 +191,7 @@ const unsigned long PUBLISH_INTERVAL = 10000; // ms - MQTT Publish Frequency
 const unsigned long RECONNECT_INTERVAL = 5000;
 const unsigned long DEBOUNCE_DELAY = 50;
 const unsigned long ETH_CHECK_INTERVAL = 1000;
-const unsigned long MQTT_CONNECT_TIMEOUT = 2000;
+const unsigned long MQTT_CONNECT_TIMEOUT = 500;  // Keep reconnect attempts short so control loop stays responsive
 
 
 // Analog Input Filtering
@@ -330,6 +339,7 @@ bool lastButtonState = LOW;
 bool lastResetButtonState = HIGH;  // External button is pulled HIGH, pressed = LOW
 bool ethConnected = false;
 bool mqttConfigured = false;
+bool haDiscoverySent = false;
 
 // ============== SETUP ==============
 
@@ -463,6 +473,8 @@ void checkEthernet() {
       Serial.println(Ethernet.localIP());
     } else {
       Serial.println("Ethernet disconnected!");
+      // Drop any stale TCP socket immediately; local PLC logic continues regardless.
+      ethClient.stop();
     }
   }
 
@@ -492,6 +504,9 @@ void reconnectMQTT() {
   // Skip if Ethernet not connected
   if (!ethConnected) return;
 
+  // Ensure stale sockets from prior failures are cleared before reconnecting.
+  ethClient.stop();
+
   Serial.print("MQTT connecting... ");
 
   // This will timeout after MQTT_CONNECT_TIMEOUT ms
@@ -510,10 +525,14 @@ void reconnectMQTT() {
 
   // Subscribe to topics
   mqttClient.subscribe(topicReset);
-  Serial.println("Subscribed to reset topic");
+  mqttClient.subscribe(topicModeCommand);
+  Serial.println("Subscribed to MQTT command topics");
 
   // Send Home Assistant discovery configs
-  sendHADiscovery();
+  if (!haDiscoverySent) {
+    sendHADiscovery();
+    haDiscoverySent = true;
+  }
 
   // Publish initial status
   publishAllStatus();
@@ -538,6 +557,18 @@ void onMqttMessage(int messageSize) {
   if (topic == topicReset) {
     if (message == "RESET" || message == "1" || message == "CLEAR") {
       resetFault();
+    }
+    return;
+  }
+
+  // Handle remote mode changes
+  if (topic == topicModeCommand) {
+    if (message == "OFF") {
+      setOperationMode(MODE_OFF);
+    } else if (message == "PRIME" || message == "ON") {
+      setOperationMode(MODE_PRIME);
+    } else if (message == "AUTO") {
+      setOperationMode(MODE_AUTO);
     }
   }
 }
